@@ -1,7 +1,12 @@
 use crate::{fault::Fault, matcher::Matcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
+};
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,18 +110,32 @@ impl Tape {
         } else {
             serde_yaml::to_string(self).map_err(|e| e.to_string())?
         };
-        use tokio::io::AsyncWriteExt;
-        let tmp = path.with_added_extension(format!("{}.tmp", std::process::id()));
-        let mut file = tokio::fs::File::create_new(&tmp)
+        let path = path.to_owned();
+        // A started blocking task runs to completion even if this future is dropped.
+        tokio::task::spawn_blocking(move || replace(&path, data.as_bytes()))
             .await
-            .map_err(|e| e.to_string())?;
-        file.write_all(data.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        file.flush().await.map_err(|e| e.to_string())?;
-        drop(file);
-        tokio::fs::rename(tmp, path)
-            .await
+            .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
     }
+}
+
+fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut attempt = 0u32;
+    // Skip names left behind by a killed process.
+    let (tmp, mut file) = loop {
+        let tmp = path.with_added_extension(format!("{}.{attempt}.tmp", std::process::id()));
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(data).and_then(|()| {
+        drop(file);
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }

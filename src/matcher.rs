@@ -29,6 +29,11 @@ pub struct Matcher {
     pub body: Option<Value>,
 }
 
+pub(crate) struct Patterns {
+    model: Option<Regex>,
+    text: Option<Regex>,
+}
+
 fn messages(v: &Value, text: &mut Vec<String>, tool: &mut bool) {
     match v {
         Value::String(s) => text.push(s.clone()),
@@ -52,6 +57,8 @@ fn messages(v: &Value, text: &mut Vec<String>, tool: &mut bool) {
                 "output",
                 "system",
                 "instructions",
+                "systemInstruction",
+                "system_instruction",
             ] {
                 if let Some(child) = o.get(key) {
                     messages(child, text, tool)
@@ -74,22 +81,37 @@ impl Matcher {
             })
             .transpose()
     }
+    pub(crate) fn compile(&self) -> Result<Patterns, String> {
+        Ok(Patterns {
+            model: self.glob().map_err(|e| e.to_string())?,
+            text: self
+                .regex
+                .as_deref()
+                .map(Regex::new)
+                .transpose()
+                .map_err(|e| e.to_string())?,
+        })
+    }
     pub fn validate(&self) -> Result<(), String> {
-        self.glob().map_err(|e| e.to_string())?;
-        if let Some(s) = &self.regex {
-            Regex::new(s).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        self.compile().map(drop)
     }
     pub fn matches(&self, provider: Provider, model: &str, path: &str, body: &Value) -> bool {
+        self.compile()
+            .is_ok_and(|p| self.matches_compiled(&p, provider, model, path, body))
+    }
+    /// `patterns` must come from `compile` on this matcher.
+    pub(crate) fn matches_compiled(
+        &self,
+        patterns: &Patterns,
+        provider: Provider,
+        model: &str,
+        path: &str,
+        body: &Value,
+    ) -> bool {
         if self.provider.is_some_and(|p| p != provider)
             || self.path.as_ref().is_some_and(|p| p != path)
             || self.body.as_ref().is_some_and(|b| b != body)
-            || self
-                .glob()
-                .ok()
-                .flatten()
-                .is_some_and(|r| !r.is_match(model))
+            || patterns.model.as_ref().is_some_and(|r| !r.is_match(model))
         {
             return false;
         }
@@ -99,9 +121,6 @@ impl Matcher {
         let text = parts.join("\n");
         self.tool_result.is_none_or(|b| b == tool)
             && self.contains.as_ref().is_none_or(|s| text.contains(s))
-            && self
-                .regex
-                .as_ref()
-                .is_none_or(|s| Regex::new(s).is_ok_and(|r| r.is_match(&text)))
+            && patterns.text.as_ref().is_none_or(|r| r.is_match(&text))
     }
 }

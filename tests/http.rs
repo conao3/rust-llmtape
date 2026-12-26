@@ -1,5 +1,6 @@
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     http::{HeaderMap, Uri},
     routing::post,
 };
@@ -10,7 +11,17 @@ use llmtape::{
 };
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::timeout,
+};
 
 const CHAT: &str = "/v1/chat/completions";
 const RESP: &str = "/v1/responses";
@@ -309,5 +320,173 @@ fn invalid_scenarios() {
             .map_err(|e| e.to_string())
             .and_then(|t| t.validate());
         assert!(result.is_err())
+    }
+}
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("llmtape-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn files(&self) -> usize {
+        std::fs::read_dir(&self.0).unwrap().count()
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn recorder(tape: &Path, upstream: &str) -> Result<Router, String> {
+    record(
+        tape.into(),
+        Upstreams {
+            upstream_openai: Some(upstream.into()),
+            upstream_anthropic: None,
+            upstream_gemini: None,
+        },
+    )
+}
+/// An upstream for one request whose body is whatever the test sends.
+async fn manual_upstream() -> (String, mpsc::Sender<Result<Bytes, std::io::Error>>) {
+    let (tx, rx) = mpsc::channel(1);
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let app = Router::new().route(
+        CHAT,
+        post(move || {
+            let rx = rx.lock().unwrap().take().unwrap();
+            std::future::ready(Body::from_stream(futures_util::stream::unfold(
+                rx,
+                |mut rx| async { rx.recv().await.map(|item| (item, rx)) },
+            )))
+        }),
+    );
+    (start(app).await, tx)
+}
+
+#[tokio::test]
+async fn record_after_client_disconnect() {
+    let dir = TempDir::new("disconnect");
+    let tape = dir.0.join("tape.json");
+    let (upstream, tx) = manual_upstream().await;
+    let base = start(recorder(&tape, &upstream).unwrap()).await;
+    tx.send(Ok("data: [DONE]\n\n".into())).await.unwrap();
+    let mut res = send(&base, CHAT, json!({})).await;
+    assert_eq!(res.chunk().await.unwrap().unwrap(), "data: [DONE]\n\n");
+    drop(res);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tx);
+    timeout(Duration::from_secs(10), async {
+        while !tape.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(Tape::load(&tape).unwrap().interactions.len(), 1);
+    assert_eq!(dir.files(), 1);
+}
+
+#[tokio::test]
+async fn cancel_unfinished_upstream_after_disconnect() {
+    let dir = TempDir::new("unfinished");
+    let (upstream, tx) = manual_upstream().await;
+    let base = start(recorder(&dir.0.join("tape.json"), &upstream).unwrap()).await;
+    tx.send(Ok("data: 1\n\n".into())).await.unwrap();
+    let mut res = send(&base, CHAT, json!({})).await;
+    res.chunk().await.unwrap().unwrap();
+    drop(res);
+    timeout(Duration::from_secs(10), tx.closed()).await.unwrap();
+    assert_eq!(dir.files(), 0);
+}
+
+#[tokio::test]
+async fn incomplete_upstream_is_not_recorded() {
+    let dir = TempDir::new("incomplete");
+    let (upstream, tx) = manual_upstream().await;
+    let base = start(recorder(&dir.0.join("tape.json"), &upstream).unwrap()).await;
+    tx.send(Ok("data: 1\n\n".into())).await.unwrap();
+    let mut res = send(&base, CHAT, json!({})).await;
+    res.chunk().await.unwrap().unwrap();
+    tx.send(Err(std::io::Error::other("cut"))).await.unwrap();
+    assert!(res.chunk().await.is_err());
+    assert_eq!(dir.files(), 0);
+}
+
+#[tokio::test]
+async fn save_ignores_leftovers_and_cleans_up() {
+    let dir = TempDir::new("save");
+    let tape = dir.0.join("tape.json");
+    for name in ["tmp", "0.tmp"] {
+        let leftover = tape.with_added_extension(format!("{}.{name}", std::process::id()));
+        std::fs::write(leftover, "partial").unwrap();
+    }
+    Tape::default().save(&tape).await.unwrap();
+    Tape::load(&tape).unwrap();
+    assert_eq!(dir.files(), 3);
+
+    let blocked = dir.0.join("blocked.json");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(Tape::default().save(&blocked).await.is_err());
+    assert_eq!(dir.files(), 4);
+}
+
+#[test]
+fn record_checks_tape_directory() {
+    let dir = TempDir::new("parent");
+    let upstream = "http://127.0.0.1:1";
+    assert!(recorder(&dir.0.join("missing/tape.json"), upstream).is_err());
+    assert!(recorder(&dir.0.join("tape.json"), upstream).is_ok());
+    assert!(recorder(Path::new("llmtape-relative-test.json"), upstream).is_ok());
+    assert!(!Path::new("llmtape-relative-test.json").exists());
+    assert_eq!(dir.files(), 0);
+}
+
+#[tokio::test]
+async fn request_body_limit() {
+    let base = offline(json!([{"respond":{}}]), Mode::Scripted).await;
+    let text = "x".repeat(3 << 20);
+    let oversized = vec![b'x'; (64 << 20) + 1];
+    for (path, body, status) in [
+        (CHAT, json!({"input":text}), 200),
+        (
+            "/__llmtape/scenario",
+            json!({"interactions":[{"respond":{"text":text}}]}),
+            204,
+        ),
+    ] {
+        assert_eq!(send(&base, path, body).await.status(), status);
+        // One byte over the limit: the server reads everything before it rejects.
+        let mut socket = TcpStream::connect(base.strip_prefix("http://").unwrap())
+            .await
+            .unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            oversized.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&oversized).await.unwrap();
+        let mut reply = [0; 12];
+        timeout(Duration::from_secs(10), socket.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 413");
+    }
+}
+
+#[tokio::test]
+async fn gemini_system_instruction_matches() {
+    let base = offline(
+        json!([{"match":{"model":"gemini-*","regex":"^hi\nbe brief$"},"respond":{}}]),
+        Mode::Scripted,
+    )
+    .await;
+    for key in ["systemInstruction", "system_instruction"] {
+        let body =
+            json!({"contents":[{"parts":[{"text":"hi"}]}], key:{"parts":[{"text":"be brief"}]}});
+        assert_eq!(send(&base, GEM, body).await.status(), 200);
     }
 }

@@ -12,7 +12,7 @@ pub mod tape;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,11 +23,32 @@ use std::{path::PathBuf, sync::Arc};
 use tape::Tape;
 use tokio::sync::Mutex;
 
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
 struct Session {
     tape: Tape,
+    /// Compiled matchers of the tape passed to `new`, in interaction order.
+    patterns: Vec<matcher::Patterns>,
     mode: Mode,
     cursor: usize,
     requests: Vec<Value>,
+}
+impl Session {
+    fn new(tape: Tape, mode: Mode) -> Result<Self, String> {
+        tape.validate()?;
+        let patterns = tape
+            .interactions
+            .iter()
+            .map(|t| t.r#match.compile())
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            tape,
+            patterns,
+            mode,
+            cursor: 0,
+            requests: vec![],
+        })
+    }
 }
 struct App {
     session: Mutex<Session>,
@@ -36,30 +57,29 @@ struct App {
 type Shared = Arc<App>;
 
 pub fn serve(tape: Tape, mode: Mode) -> Result<Router, String> {
-    tape.validate()?;
-    Ok(router(tape, mode, None))
+    Ok(router(Session::new(tape, mode)?, None))
 }
 pub fn record(path: PathBuf, upstreams: Upstreams) -> Result<Router, String> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.is_dir()
+    {
+        return Err(format!("tape directory not found: {}", dir.display()));
+    }
     let tape = if path.try_exists().map_err(|e| e.to_string())? {
         Tape::load(&path)?
     } else {
         Tape::default()
     };
     Ok(router(
-        tape,
-        Mode::Replay,
+        Session::new(tape, Mode::Replay)?,
         Some(proxy::Proxy::new(path, upstreams)?),
     ))
 }
 
-fn router(tape: Tape, mode: Mode, proxy: Option<proxy::Proxy>) -> Router {
+fn router(session: Session, proxy: Option<proxy::Proxy>) -> Router {
     let app = Arc::new(App {
-        session: Mutex::new(Session {
-            tape,
-            mode,
-            cursor: 0,
-            requests: vec![],
-        }),
+        session: Mutex::new(session),
         proxy,
     });
     Router::new()
@@ -85,6 +105,7 @@ fn router(tape: Tape, mode: Mode, proxy: Option<proxy::Proxy>) -> Router {
         .route("/v1/messages", post(handle))
         .route("/v1/responses", post(handle))
         .route("/v1beta/models/{model}", post(handle))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(app)
 }
 
@@ -92,15 +113,11 @@ async fn scenario(State(app): State<Shared>, Json(tape): Json<Tape>) -> Response
     if app.proxy.is_some() {
         return StatusCode::CONFLICT.into_response();
     }
-    if let Err(e) = tape.validate() {
-        return (StatusCode::BAD_REQUEST, e).into_response();
-    }
-    *app.session.lock().await = Session {
-        tape,
-        mode: Mode::Scripted,
-        cursor: 0,
-        requests: vec![],
+    let session = match Session::new(tape, Mode::Scripted) {
+        Ok(session) => session,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    *app.session.lock().await = session;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -123,8 +140,9 @@ async fn handle(State(app): State<Shared>, uri: Uri, headers: HeaderMap, bytes: 
             .unwrap_or_else(|e| (StatusCode::BAD_GATEWAY, e).into_response());
     }
     let turns = &s.tape.interactions;
-    let matches = |t: &&tape::Turn| {
-        t.r#match.matches(
+    let matches = |i: &usize| {
+        turns[*i].r#match.matches_compiled(
+            &s.patterns[*i],
             provider,
             model,
             path,
@@ -132,9 +150,10 @@ async fn handle(State(app): State<Shared>, uri: Uri, headers: HeaderMap, bytes: 
         )
     };
     let selected = match s.mode {
-        Mode::Scripted => turns.iter().find(matches),
-        _ => turns.get(s.cursor).filter(matches),
-    };
+        Mode::Scripted => (0..turns.len()).find(matches),
+        _ => Some(s.cursor).filter(|i| *i < turns.len() && matches(i)),
+    }
+    .map(|i| &turns[i]);
     let Some(turn) = selected.cloned() else {
         let expected = if s.mode == Mode::Scripted {
             json!(turns.iter().map(|t| &t.r#match).collect::<Vec<_>>())

@@ -13,6 +13,13 @@ use futures_util::stream;
 use reqwest::{Client, Url};
 use serde_json::Value;
 use std::{collections::BTreeMap, io, path::PathBuf};
+use tokio::{
+    sync::mpsc,
+    time::{Duration, sleep},
+};
+
+/// Time the upstream has to finish once the client is gone.
+const CLOSED_CLIENT_GRACE: Duration = Duration::from_secs(1);
 
 pub struct Proxy {
     client: Client,
@@ -148,47 +155,76 @@ impl Capture {
             headers: self.headers,
             body: String::new(),
         };
-        // Forward each upstream frame immediately. Commit only after a clean EOF.
-        let state = (upstream, Vec::new(), meta, app, self.matcher, self.secrets);
-        let relay = stream::try_unfold(
-            state,
-            |(mut upstream, mut data, mut meta, app, matcher, secrets)| async move {
-                if let Some(frame) = upstream
-                    .chunk()
-                    .await
-                    .map_err(|e| io::Error::other(e.without_url()))?
-                {
-                    data.extend_from_slice(&frame);
-                    return Ok::<_, io::Error>(Some((
-                        frame,
-                        (upstream, data, meta, app, matcher, secrets),
-                    )));
-                }
-                meta.body = String::from_utf8(data).map_err(io::Error::other)?;
-                redact(&mut meta.body, &secrets);
-                redact(&mut meta.content_type, &secrets);
-                if let Some(retry) = &mut meta.retry_after {
-                    redact(retry, &secrets);
-                }
-                let mut s = app.session.lock().await;
-                s.tape.interactions.push(Turn {
-                    r#match: matcher,
-                    recorded: Some(meta),
-                    respond: None,
-                    fault: Default::default(),
-                });
-                if let Err(e) = s.tape.save(&app.proxy.as_ref().unwrap().path).await {
-                    s.tape.interactions.pop();
-                    return Err(io::Error::other(e));
-                }
-                Ok(None)
-            },
-        );
+        // The relay owns the upstream response, so a client that leaves cannot cancel a commit.
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                result = read(upstream, &tx) => result,
+                () = async { tx.closed().await; sleep(CLOSED_CLIENT_GRACE).await } => return,
+            };
+            let result = match result {
+                Ok(data) => commit(&app, self.matcher, meta, data, &self.secrets).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result
+                && let Err(unsent) = tx.send(Err(e)).await
+            {
+                eprintln!("Interaction not recorded: {}", unsent.0.unwrap_err());
+            }
+        });
+        let relay = stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
         let mut response = Response::new(Body::from_stream(relay));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         Ok(response)
     }
+}
+
+/// Forward each upstream frame immediately and return the whole body after a clean EOF.
+/// Keep reading after the client leaves; the caller bounds that time.
+async fn read(
+    mut upstream: reqwest::Response,
+    tx: &mpsc::Sender<io::Result<Bytes>>,
+) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    while let Some(frame) = upstream
+        .chunk()
+        .await
+        .map_err(|e| io::Error::other(e.without_url()))?
+    {
+        data.extend_from_slice(&frame);
+        let _ = tx.send(Ok(frame)).await;
+    }
+    Ok(data)
+}
+
+async fn commit(
+    app: &Shared,
+    matcher: Matcher,
+    mut meta: Recording,
+    data: Vec<u8>,
+    secrets: &[String],
+) -> io::Result<()> {
+    meta.body = String::from_utf8(data).map_err(io::Error::other)?;
+    redact(&mut meta.body, secrets);
+    redact(&mut meta.content_type, secrets);
+    if let Some(retry) = &mut meta.retry_after {
+        redact(retry, secrets);
+    }
+    let mut s = app.session.lock().await;
+    s.tape.interactions.push(Turn {
+        r#match: matcher,
+        recorded: Some(meta),
+        respond: None,
+        fault: Default::default(),
+    });
+    if let Err(e) = s.tape.save(&app.proxy.as_ref().unwrap().path).await {
+        s.tape.interactions.pop();
+        return Err(io::Error::other(e));
+    }
+    Ok(())
 }
 
 fn strip_transport(h: &mut HeaderMap) {
