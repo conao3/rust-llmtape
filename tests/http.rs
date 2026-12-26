@@ -490,3 +490,347 @@ async fn gemini_system_instruction_matches() {
         assert_eq!(send(&base, GEM, body).await.status(), 200);
     }
 }
+
+async fn text(base: &str, path: &str, body: Value) -> String {
+    send(base, path, body).await.text().await.unwrap()
+}
+
+#[tokio::test]
+async fn thinking_blocks() {
+    let base = offline(
+        json!([
+            {"match":{"contains":"tool"},"respond":{
+                "thinking":{"text":"hmm","signature":"c2ln"},
+                "text":"hi",
+                "tool_calls":[{"id":"c1","name":"lookup","arguments":{"q":"rust"}}]
+            }},
+            {"respond":{"thinking":{"text":"hmm"},"text":"hi"}}
+        ]),
+        Mode::Scripted,
+    )
+    .await;
+    let msg = |stream| json!({"stream":stream,"messages":[{"role":"user","content":"tool"}]});
+    let gem = json!({"contents":[{"parts":[{"text":"tool"}]}]});
+    let json = async |path, body| send(&base, path, body).await.json::<Value>().await.unwrap();
+
+    assert_eq!(
+        json(MSG, msg(false)).await["content"],
+        json!([
+            {"type":"thinking","thinking":"hmm","signature":"c2ln"},
+            {"type":"text","text":"hi"},
+            {"type":"tool_use","id":"c1","name":"lookup","input":{"q":"rust"}}
+        ])
+    );
+    let stream = events(send(&base, MSG, msg(true)).await).await;
+    assert_eq!(
+        stream[1..8],
+        [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}),
+            json!({"type":"content_block_stop","index":1}),
+        ]
+    );
+    assert_eq!(
+        stream[8]["content_block"],
+        json!({"type":"tool_use","id":"c1","name":"lookup","input":{}})
+    );
+
+    let parts = json!([
+        {"text":"hmm","thought":true},
+        {"text":"hi"},
+        {"functionCall":{"id":"c1","name":"lookup","args":{"q":"rust"}},"thoughtSignature":"c2ln"}
+    ]);
+    assert_eq!(
+        json(GEM, gem.clone()).await["candidates"][0]["content"]["parts"],
+        parts
+    );
+    let stream = events(send(&base, GEM_STREAM, gem).await).await;
+    for (event, part) in stream.iter().zip(parts.as_array().unwrap()) {
+        assert_eq!(&event["candidates"][0]["content"]["parts"][0], part);
+    }
+    assert_eq!(
+        json(GEM, json!({})).await["candidates"][0]["content"]["parts"][1],
+        json!({"text":"hi","thoughtSignature":"bGxtdGFwZQ=="})
+    );
+    for path in [CHAT, RESP] {
+        assert!(!text(&base, path, json!({})).await.contains("hmm"));
+    }
+}
+
+#[tokio::test]
+async fn corrupt_and_stall_streams() {
+    let recorded = "data: {\"n\":1}\r\n\r\ndata: {\ndata: \"n\":2\ndata: }\n\ndata: {\"n\":3}\n\n";
+    let base = offline(
+        json!([
+            {"match":{"contains":"tape"},
+             "recorded":{"headers":{},"status":200,"content_type":"text/event-stream","body":recorded},
+             "fault":{"corrupt_json_chunk":2}},
+            {"match":{"contains":"slow"},"respond":{"text":"a b"},"fault":{"stall_ms":300}},
+            {"match":{"contains":"cut"},"respond":{"text":"a b"},
+             "fault":{"stall_ms":300,"truncate_after_chunks":1}},
+            {"respond":{"text":"\u{3042}\u{3044}"},"fault":{"corrupt_json_chunk":2}}
+        ]),
+        Mode::Scripted,
+    )
+    .await;
+    assert_eq!(
+        text(&base, CHAT, json!({"input":"tape"})).await,
+        "data: {\"n\":1}\r\n\r\ndata: {\ndata: \"n\":2\ndata: \n\ndata: {\"n\":3}\n\n"
+    );
+    for (path, body) in [
+        (CHAT, json!({"stream":true})),
+        (RESP, json!({"stream":true})),
+        (MSG, json!({"stream":true})),
+        (GEM_STREAM, json!({})),
+    ] {
+        let raw = text(&base, path, body).await;
+        let bad: Vec<_> = raw
+            .split_terminator("\n\n")
+            .enumerate()
+            .filter(|(_, frame)| {
+                let data = frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .unwrap();
+                data != "[DONE]" && serde_json::from_str::<Value>(data).is_err()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(bad, [1], "{path}: {raw}");
+    }
+    for (input, complete) in [("slow", true), ("cut", false)] {
+        let mut res = send(&base, CHAT, json!({"stream":true,"input":input})).await;
+        assert!(res.chunk().await.unwrap().is_some());
+        let first = std::time::Instant::now();
+        let next = res.chunk().await;
+        assert!(first.elapsed() >= Duration::from_millis(200));
+        assert_eq!(next.is_ok(), complete);
+    }
+}
+
+/// Requests of one agent loop after `done` completed calls, in each provider's format.
+fn history(path: &str, done: usize) -> Value {
+    let calls = [
+        ("c1", "geocode", json!({"city":"Kyoto"}), "lat 35"),
+        ("c2", "weather", json!({"lat":35}), "sunny"),
+    ];
+    let mut turns = vec![if path == GEM {
+        json!({"role":"user","parts":[{"text":"go"}]})
+    } else {
+        json!({"role":"user","content":"go"})
+    }];
+    for (id, name, args, result) in calls.into_iter().take(done) {
+        turns.extend(match path {
+            CHAT => [
+                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                json!({"role":"tool","tool_call_id":id,"content":result}),
+            ],
+            RESP => [
+                json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
+                json!({"type":"function_call_output","call_id":id,"output":result}),
+            ],
+            MSG => [
+                json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":args}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":[{"type":"text","text":result}]}]}),
+            ],
+            _ => [
+                json!({"role":"model","parts":[{"functionCall":{"name":name,"args":args}}]}),
+                json!({"role":"user","parts":[{"functionResponse":{"name":name,"response":{"result":result}}}]}),
+            ],
+        });
+    }
+    let key = match path {
+        RESP => "input",
+        GEM => "contents",
+        _ => "messages",
+    };
+    json!({"model":"m", key:turns})
+}
+const CHAIN: &str = r#"
+interactions:
+  - match: {tool_chain: []}
+    respond: {tool_calls: [{id: c1, name: geocode, arguments: {city: Kyoto}}]}
+  - match: {tool_chain: [{name: geocode, arguments: {city: Kyoto}, result: lat 35}]}
+    respond: {tool_calls: [{id: c2, name: weather, arguments: {lat: 35}}]}
+  - match: {tool_chain: [{name: geocode}, {name: weather, result: sunny}]}
+    respond: {text: finished}
+"#;
+
+#[tokio::test]
+async fn tool_chain_matches_each_turn() {
+    let dir = TempDir::new("chain");
+    let file = dir.0.join("tape.yaml");
+    std::fs::write(&file, CHAIN).unwrap();
+    for path in [CHAT, RESP, MSG, GEM] {
+        let load = |mode| start(serve(Tape::load(&file).unwrap(), mode).unwrap());
+        let strict = load(Mode::StrictReplay).await;
+        let scripted = load(Mode::Scripted).await;
+        // Skipping a step leaves the strict cursor in place.
+        let skipped = send(&strict, path, history(path, 1)).await;
+        assert_eq!(skipped.status(), 500);
+        for (done, expected) in ["geocode", "weather", "finished"].into_iter().enumerate() {
+            for base in [&strict, &scripted] {
+                let reply = text(base, path, history(path, done)).await;
+                assert!(reply.contains(expected), "{path} {done}: {reply}");
+            }
+        }
+        // Without its last result, the chain is incomplete.
+        let mut pending = history(path, 2);
+        for key in ["messages", "input", "contents"] {
+            if let Some(turns) = pending[key].as_array_mut() {
+                turns.pop();
+            }
+        }
+        assert_eq!(send(&scripted, path, pending).await.status(), 500);
+    }
+}
+
+#[tokio::test]
+async fn tool_chain_pairs_results() {
+    let turns = json!([
+        {"match":{"tool_chain":[{"id":"a","result":"one"},{"id":"b","result":"two"}]},"respond":{}},
+        {"match":{"tool_chain":[{"id":"orphan","result":"late"}]},"respond":{}},
+        {"match":{"tool_chain":[{"name":"f","result":"1"},{"name":"f","result":"2"}]},"respond":{}}
+    ]);
+    let base = offline(turns, Mode::Scripted).await;
+    // Results without an ID answer calls of the same name in order.
+    let by_name = json!({"contents":[
+        {"parts":[{"functionCall":{"id":"x","name":"f"}},{"functionCall":{"id":"y","name":"f"}}]},
+        {"parts":[{"functionResponse":{"name":"f","response":{"n":1}}},{"functionResponse":{"name":"f","response":{"n":2}}}]}
+    ]});
+    // Parallel results may arrive in any order.
+    let parallel = json!({"messages":[
+        {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}},{"type":"tool_use","id":"b","name":"f","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"two"},{"type":"tool_result","tool_use_id":"a","content":"one"}]}
+    ]});
+    let orphan =
+        json!({"input":[{"type":"function_call_output","call_id":"orphan","output":"late"}]});
+    for (path, body) in [(MSG, parallel), (RESP, orphan), (GEM, by_name)] {
+        assert_eq!(send(&base, path, body).await.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn record_native_streams_and_replay_with_fault() {
+    const MSG_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    const GEM_SSE: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\",\"thought\":true}]}}]}\r\n\r\ndata: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\r\n\r\n";
+    const JSON: &str = r#"{"native": true}"#;
+    let reply = |sse: bool, body| {
+        let kind = if sse {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        ([("content-type", kind)], body)
+    };
+    let upstream = start(
+        Router::new()
+            .route(
+                MSG,
+                post(async move |Json(v): Json<Value>| {
+                    let sse = v["stream"] == true;
+                    reply(sse, if sse { MSG_SSE } else { JSON })
+                }),
+            )
+            .route(
+                "/v1beta/models/{model}",
+                post(async move |uri: Uri| {
+                    let sse = uri.path().ends_with(":streamGenerateContent");
+                    assert_eq!(uri.query(), sse.then_some("alt=sse"));
+                    reply(sse, if sse { GEM_SSE } else { JSON })
+                }),
+            ),
+    )
+    .await;
+    let dir = TempDir::new("native");
+    let file = dir.0.join("tape.yaml");
+    let upstreams = Upstreams {
+        upstream_openai: None,
+        upstream_anthropic: Some(upstream.clone()),
+        upstream_gemini: Some(upstream),
+    };
+    let recorder = start(record(file.clone(), upstreams).unwrap()).await;
+    let tool = json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}]});
+    let mut tool_stream = tool.clone();
+    tool_stream["stream"] = json!(true);
+    let session = [
+        (MSG, tool, JSON),
+        (MSG, tool_stream, MSG_SSE),
+        (GEM, json!({"contents":[]}), JSON),
+        (GEM_STREAM, json!({"contents":[]}), GEM_SSE),
+    ];
+    for (path, body, expected) in &session {
+        assert_eq!(text(&recorder, path, body.clone()).await, *expected);
+    }
+    let replay = start(serve(Tape::load(&file).unwrap(), Mode::StrictReplay).unwrap()).await;
+    for (path, body, expected) in &session {
+        assert_eq!(text(&replay, path, body.clone()).await, *expected);
+    }
+
+    let mut tape = Tape::load(&file).unwrap();
+    for turn in &mut tape.interactions {
+        turn.fault = serde_json::from_value(json!({"truncate_after_chunks":1})).unwrap();
+    }
+    let faulty = start(serve(tape, Mode::StrictReplay).unwrap()).await;
+    for (path, body, expected) in session {
+        let mut res = send(&faulty, path, body).await;
+        let first = res.chunk().await.unwrap().unwrap();
+        if expected == JSON {
+            assert_eq!(first, JSON);
+        } else {
+            let blank = if path == MSG { "\n\n" } else { "\r\n\r\n" };
+            assert_eq!(first, expected.split_inclusive(blank).next().unwrap());
+            assert!(res.chunk().await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_replay_is_deterministic() {
+    let turn = json!({"respond":{
+        "thinking":{"text":"hmm"},"text":"a b","tool_calls":[{"name":"f","arguments":{"z":1,"a":2}}]
+    }});
+    let turns = json!(vec![turn; 8]);
+    let run = async |base: &str| {
+        let mut bodies = vec![];
+        for (path, stream) in [
+            (CHAT, false),
+            (CHAT, true),
+            (RESP, false),
+            (RESP, true),
+            (MSG, false),
+            (MSG, true),
+            (GEM, false),
+            (GEM_STREAM, true),
+        ] {
+            let res = send(base, path, json!({"model":"m","stream":stream})).await;
+            assert_eq!(res.status(), 200);
+            bodies.push(res.bytes().await.unwrap());
+        }
+        assert_eq!(send(base, MSG, json!({})).await.status(), 500);
+        bodies
+    };
+    let base = offline(turns.clone(), Mode::StrictReplay).await;
+    let first = run(&base).await;
+    send(&base, "/__llmtape/reset", json!({})).await;
+    assert_eq!(run(&base).await, first);
+    assert_eq!(run(&offline(turns, Mode::StrictReplay).await).await, first);
+}
+
+#[test]
+fn invalid_native_fields() {
+    for turn in [
+        json!({"respond":{},"fault":{"corrupt_json_chunk":0}}),
+        json!({"respond":{},"match":{"tool_chain":[{"tool":"f"}]}}),
+        json!({"respond":{"thinking":{"signature":"x"}}}),
+    ] {
+        let result = serde_json::from_value::<Tape>(json!({"interactions":[turn]}))
+            .map_err(|e| e.to_string())
+            .and_then(|t| t.validate());
+        assert!(result.is_err())
+    }
+}

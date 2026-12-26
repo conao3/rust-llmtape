@@ -2,6 +2,7 @@
 
 pub const CRATE_NAME: &str = "llmtape";
 
+mod chain;
 pub mod cli;
 mod fault;
 mod matcher;

@@ -124,6 +124,9 @@ fn chat(model: &str, stream: bool, include_usage: bool, r: &Reply, bad: bool) ->
 fn anthropic(model: &str, stream: bool, r: &Reply, bad: bool) -> String {
     let mut msg = json!({"id":"msg_llmtape","type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":r.usage.input_tokens,"output_tokens":0}});
     let mut blocks = vec![];
+    if let Some(t) = &r.thinking {
+        blocks.push(json!({"type":"thinking","thinking":t.text,"signature":t.signature}))
+    }
     if !r.text.is_empty() || r.tool_calls.is_empty() {
         blocks.push(json!({"type":"text","text":r.text}))
     }
@@ -144,16 +147,27 @@ fn anthropic(model: &str, stream: bool, r: &Reply, bad: bool) -> String {
     let mut e = Events::default();
     e.push(json!({"type":"message_start","message":msg}));
     for (i, mut block) in blocks.into_iter().enumerate() {
-        let delta = if block["type"] == "text" {
-            block["text"] = json!("");
-            json!({"type":"text_delta","text":r.text})
-        } else {
-            let args = arguments(block["input"].as_object().unwrap(), bad);
-            block["input"] = json!({});
-            json!({"type":"input_json_delta","partial_json":args})
+        let deltas = match block["type"].as_str() {
+            Some("thinking") => vec![
+                json!({"type":"thinking_delta","thinking":block["thinking"].take()}),
+                json!({"type":"signature_delta","signature":block["signature"].take()}),
+            ],
+            Some("text") => vec![json!({"type":"text_delta","text":block["text"].take()})],
+            _ => {
+                let args = arguments(block["input"].as_object().unwrap(), bad);
+                block["input"] = json!({});
+                vec![json!({"type":"input_json_delta","partial_json":args})]
+            }
         };
+        for key in ["thinking", "signature", "text"] {
+            if let Some(value) = block.get_mut(key) {
+                *value = json!("")
+            }
+        }
         e.push(json!({"type":"content_block_start","index":i,"content_block":block}));
-        e.push(json!({"type":"content_block_delta","index":i,"delta":delta}));
+        for delta in deltas {
+            e.push(json!({"type":"content_block_delta","index":i,"delta":delta}));
+        }
         e.push(json!({"type":"content_block_stop","index":i}));
     }
     e.push(json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":r.usage.output_tokens}}));
@@ -163,11 +177,27 @@ fn anthropic(model: &str, stream: bool, r: &Reply, bad: bool) -> String {
 
 fn gemini(stream: bool, r: &Reply, bad: bool) -> String {
     let mut parts = vec![];
+    if let Some(t) = &r.thinking {
+        parts.push(json!({"text":t.text,"thought":true}))
+    }
+    let answer = parts.len();
     if !r.text.is_empty() || r.tool_calls.is_empty() {
         parts.push(json!({"text":r.text}))
     }
     for c in &r.tool_calls {
-        parts.push(json!({"functionCall":{"name":c.name,"args":if bad{json!("{")}else{json!(c.arguments)}}}))
+        let mut call = json!({"name":c.name,"args":if bad{json!("{")}else{json!(c.arguments)}});
+        if let Some(id) = &c.id {
+            call["id"] = json!(id)
+        }
+        parts.push(json!({"functionCall":call}))
+    }
+    if let Some(t) = &r.thinking {
+        // The signature belongs to the first function call, or to the text without one.
+        let signed = parts
+            .iter()
+            .position(|p| p.get("functionCall").is_some())
+            .unwrap_or(answer);
+        parts[signed]["thoughtSignature"] = json!(t.signature)
     }
     let chunk = |parts: Vec<Value>| json!({"candidates":[{"index":0,"content":{"role":"model","parts":parts}}]});
     let mut e = Events::default();

@@ -16,6 +16,8 @@ pub struct Fault {
     pub status: Option<u16>,
     pub retry_after: Option<u32>,
     pub truncate_after_chunks: Option<usize>,
+    pub corrupt_json_chunk: Option<usize>,
+    pub stall_ms: u64,
     pub chunk_delay_ms: u64,
     pub first_byte_delay_ms: u64,
     pub malformed_tool_json: bool,
@@ -26,11 +28,13 @@ impl Fault {
         self == &Self::default()
     }
     pub fn validate(&self) -> Result<(), String> {
-        if matches!(self.status, None | Some(429 | 500 | 502 | 503 | 529)) {
-            Ok(())
-        } else {
-            Err("unsupported fault status".into())
+        if !matches!(self.status, None | Some(429 | 500 | 502 | 503 | 529)) {
+            return Err("unsupported fault status".into());
         }
+        if self.corrupt_json_chunk == Some(0) {
+            return Err("corrupt_json_chunk counts from 1".into());
+        }
+        Ok(())
     }
     pub async fn delay(&self, latency: u64) {
         let ms = self.first_byte_delay_ms.saturating_add(latency);
@@ -82,12 +86,22 @@ impl Fault {
         if !frame.is_empty() {
             chunks.push(frame);
         }
+        if let Some(chunk) = self
+            .corrupt_json_chunk
+            .and_then(|n| chunks.get_mut(n.checked_sub(1)?))
+        {
+            corrupt(chunk);
+        }
         let mut chunks = chunks.into_iter();
+        let stall = self.stall_ms;
         let limit = self.truncate_after_chunks;
         let delay = self.chunk_delay_ms;
         Body::from_stream(stream::unfold(0, move |i| {
             let next = chunks.next();
             async move {
+                if i == 1 && stall > 0 {
+                    sleep(Duration::from_millis(stall)).await
+                }
                 if limit == Some(i) {
                     // Give hyper a chance to flush the preceding frame before aborting the body.
                     sleep(Duration::from_millis(10)).await;
@@ -100,5 +114,21 @@ impl Fault {
                 Some((Ok(chunk), i + 1))
             }
         }))
+    }
+}
+
+/// Cut the last nonempty data line of an SSE event in half, keeping the event framing.
+fn corrupt(frame: &mut String) {
+    let mut end = frame.len();
+    while let Some(line) = frame[..end].split_inclusive('\n').next_back() {
+        let start = end - line.len();
+        let json = line.strip_prefix("data:").unwrap_or_default().trim();
+        if !json.is_empty() {
+            let from = start + line.rfind(json).unwrap();
+            let cut = frame.floor_char_boundary(from + json.len() / 2);
+            frame.replace_range(cut..from + json.len(), "");
+            return;
+        }
+        end = start;
     }
 }

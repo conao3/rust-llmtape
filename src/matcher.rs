@@ -1,3 +1,4 @@
+use crate::chain::{self, Step};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +24,8 @@ pub struct Matcher {
     pub regex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_chain: Option<Vec<Step>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +70,12 @@ fn messages(v: &Value, text: &mut Vec<String>, tool: &mut bool) {
         }
         _ => {}
     }
+}
+
+pub(crate) fn message_text(v: &Value) -> String {
+    let mut parts = vec![];
+    messages(v, &mut parts, &mut false);
+    parts.join("\n")
 }
 
 impl Matcher {
@@ -120,6 +129,10 @@ impl Matcher {
         messages(body, &mut parts, &mut tool);
         let text = parts.join("\n");
         self.tool_result.is_none_or(|b| b == tool)
+            && self
+                .tool_chain
+                .as_ref()
+                .is_none_or(|steps| chain::matches(steps, body))
             && self.contains.as_ref().is_none_or(|s| text.contains(s))
             && patterns.text.as_ref().is_none_or(|r| r.is_match(&text))
     }

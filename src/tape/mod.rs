@@ -40,10 +40,24 @@ pub struct Recording {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Reply {
+    pub thinking: Option<Thinking>,
     pub text: String,
     pub tool_calls: Vec<Call>,
     pub usage: Usage,
     pub latency_ms: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thinking {
+    pub text: String,
+    #[serde(default = "Thinking::signature")]
+    pub signature: String,
+}
+impl Thinking {
+    /// Base64, because Gemini SDKs decode signatures as bytes.
+    fn signature() -> String {
+        "bGxtdGFwZQ==".into()
+    }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
