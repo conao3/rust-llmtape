@@ -1,0 +1,13 @@
+[package]
+name = "llmtape"
+version = "0.1.0"
+edition = "2024"
+description = "Local LLM API emulator, deterministic cassette recorder/replayer, and fault-injection proxy for OpenAI, Anthropic, and Gemini"
+license = "Apache-2.0"
+repository = "https://github.com/conao3/rust-llmtape"
+homepage = "https://github.com/conao3/rust-llmtape"
+readme = "README.md"
+keywords = ["llm", "testing", "mock", "proxy", "vcr"]
+categories = ["development-tools::testing", "command-line-utilities"]
+
+[dependencies]
