@@ -5,9 +5,17 @@ edition = "2024"
 description = "Local LLM API emulator, deterministic cassette recorder/replayer, and fault-injection proxy for OpenAI, Anthropic, and Gemini"
 license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-llmtape"
-homepage = "https://github.com/conao3/rust-llmtape"
 readme = "README.md"
 keywords = ["llm", "testing", "mock", "proxy", "vcr"]
 categories = ["development-tools::testing", "command-line-utilities"]
 
 [dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
