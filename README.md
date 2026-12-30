@@ -1,8 +1,8 @@
+<p align="center"><img src="docs/assets/banner.png" alt="llmtape: Local HTTP LLM API emulator, deterministic cassette recorder, and fault-injection proxy" width="880"></p>
 <p align="center"><strong>Local HTTP LLM API emulator, deterministic cassette recorder, and fault-injection proxy</strong></p>
 <p align="center"><a href="https://github.com/conao3/rust-llmtape/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-llmtape/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-llmtape" alt="License: Apache-2.0"></a> <a href="https://github.com/conao3/rust-llmtape/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-llmtape?style=flat" alt="GitHub stars"></a></p>
 <p align="center"><a href="#quick-start">Quick start</a> | <a href="#example-workflow">Example workflow</a> | <a href="#capabilities">Capabilities</a> | <a href="#license">License</a></p>
-
-# llmtape
+<h1>llmtape</h1>
 
 Testing LLM clients against live provider endpoints is slow, nondeterministic, and expensive, and reproducing edge cases like HTTP 429 rate limits, multi-turn tool calls, or mid-stream disconnects is hard to trigger reliably. `llmtape` runs a local loopback HTTP emulator, cassette recorder/replayer, and fault-injection proxy for OpenAI, Anthropic, and Gemini clients. Every replay runs completely offline with no API keys required beyond loopback.
 
